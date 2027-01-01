@@ -291,3 +291,44 @@ UI 映射:`sending`=单勾灰 / `delivered`=双勾灰 / `read`=双勾绿。
 
 历史上的 `[[sg-call:voice]]` 聊天消息是旧 TRTC 时代的信令残留。新系统**不再发这种消息**——
 通话状态全走 call API。渲染建议:遇到这种历史消息显示为"📞 语音通话"灰色记录条即可,不要显示"Join"按钮。
+
+
+---
+
+## 5. 真机实测验证记录(2027-01-01,生产环境)
+
+以下条目全部在真实服务器 + 真实 OPPO 安卓机 + Chrome WebRTC 对端上实测通过,非推断:
+
+| 验证项 | 结果 | 证据 |
+|---|---|---|
+| 邀请→FCM 推送→被叫全屏来电+悬浮通知+响铃+震动 | ✅ | logcat 显示 FirebaseInstanceIdReceiver→CallActivity 拉起→Ringtone/Vibrator 触发 |
+| 接听→join→双方状态 active | ✅ | 状态轮询双向一致 |
+| offer/answer/ICE 全链路信令交换 | ✅ | seq 完整有序 |
+| **ICE connected + 双向 RTP 音频流** | ✅ | 浏览器端 getStats:下行 75,515 字节/1831 包/**零丢失**,上行 110,572 字节;RTT 4ms;跨 NAT 隔离网段直连成功(peer-reflexive) |
+| 服务端内容幂等:同一载荷连发 3 次 | ✅ | 服务端只落 1 行 seq(见下) |
+| ICE 8 秒自愈超时→客户端干净收场 | ✅ | logcat 音频资源按序释放 |
+
+### 5.1 双通道冗余与服务端内容幂等(iOS 必须理解的设计)
+
+客户端对 offer/answer 会**同时**走 socket emit 与 REST POST 双通道(可靠性设计)。
+服务端自 2027-01-01 起对 `(发送者, 完全相同载荷)` 做 **10 秒窗内容幂等**:重复到达只落一行 seq。
+因此:
+
+- **iOS 发送端**:照做双通道冗余,不必担心重复
+- **iOS 接收端**:仍必须实现两层防护——①按 seq 去重;②**SDP 幂等锁**——同一场通话 offer/answer 只应用一次(重复 setRemoteDescription 会重建本地 SDP 引发 answer 风暴与 ICE 震荡,安卓真机实测复现过 seq4/5/10/11 四连 answer)
+- ICE candidate 重复应用无害,无需额外防护
+
+### 5.2 ICE candidate 载荷格式(最终确认)
+
+嵌套对象,双向一致:
+```json
+{ "type": "ice", "candidate": { "sdpMid": "0", "sdpMLineIndex": 0, "candidate": "candidate:842163049 1 udp 41819903 1.2.3.4 38752 typ host ..." } }
+```
+⚠️ `candidate` 字段是**对象**不是字符串——iOS 解析时若按字符串直取会静默失败(测试 harness 曾因此 ICE 全灭)。
+
+### 5.3 跨网段直连实测结论
+
+测试拓扑:手机 192.168.100.x(主路由 WiFi)↔ PC 192.168.31.x(级联路由后),手机 ping PC 100% 丢包。
+ICE 仍通过 **peer-reflexive candidate** 机制打通(PC→手机单向可达即可)。
+生产环境(蜂窝↔WiFi 双 NAT)通常更严苛,**TURN 中继是必备兜底**——服务端 coturn 已就绪,凭证下发已验证,
+仅剩云安全组 UDP 3478/49152-49252 放行这一物理开关。
