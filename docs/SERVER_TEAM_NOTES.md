@@ -118,3 +118,48 @@ Android 端现在的对齐策略:
 
 如服务端有"管理员强制下线需要骑手手动确认才能再上线"类的需求,需要独立标志位,
 当前 `status` 单字段无法区分"网络失败未同步"与"被强制下线"。
+
+
+---
+
+## P0 — ✅ coturn 配置事故修复记录(2027-01-01,已生产验证)
+
+安全组放行后发现 coturn 本身三个连环配置问题,**已全部修复并实测验证**:
+
+### 事故 1:配置文件路径陷阱
+- systemd 单元实际加载的是 `/etc/coturn/turnserver.conf`(注意中间多级 coturn 目录)
+- 而 `/etc/turnserver.conf` 里有一份看起来完整的配置——**那是死文件,从来没被读过**
+- 真实生效的配置只剩几行日志选项,等于全默认裸奔
+
+### 事故 2:开放中继安全洞(严重)
+- 真实配置没有任何鉴权(`use-auth-secret` 只写在死文件里)
+- 实测:**无凭证 allocate 直接成功**——任何人都能白嫖服务器做媒体中继(带宽盗窃/滥用向量)
+- 修复后实测:无凭证 allocate 收到 401,带凭证成功
+
+### 事故 3:缺 external-ip,跨网媒体必死
+- 阿里云 ECS 网卡是内网 IP(172.29.x.x),公网 IP 是 1:1 NAT 映射
+- coturn 不知道自己的公网 IP,中继候选人证发的是内网 IP——**跨网通话物理必败**
+- 修复:`external-ip=43.97.16.114/172.29.15.212`
+
+### 现有效配置(/etc/coturn/turnserver.conf)
+```
+listening-port=3478
+use-auth-secret + static-auth-secret(与后端 TURN_AUTH_SECRET 一致)
+realm=senanggo.com
+min-port=49152 / max-port=49252
+external-ip=43.97.16.114/172.29.15.212
+fingerprint / no-multicast-peers / total-quota=100
+```
+
+### 配套:阿里云安全组入方向已放行
+- UDP 3478(STUN/TURN 控制)+ TCP 3478(备选)+ UDP 49152-49252(中继媒体段)
+
+### 生产实测验证(2027-01-01)
+- STUN binding 外网应答 ✅
+- 无凭证 allocate → 401 ✅ / 后端时效凭证 allocate → 成功且 XOR-RELAYED-ADDRESS=43.97.16.114:49xxx ✅
+- **强制 relay 端到端通话:浏览器(relay)↔ 真机(srflx)双向 RTP 15 秒+,RTT 86ms,丢包 2/893** ✅
+
+### 运维备忘
+- coturn 已 `systemctl enable`(开机自启),后端 pm2 也有 pm2-root.service
+- 改配置后 `systemctl restart coturn` 即时生效,不影响 API 服务
+- 排障先看 `/var/log/coturn/turnserver.log`

@@ -36,6 +36,48 @@
 
 ---
 
+
+---
+
+## 0.5 接入速查(2027-01-01 补,iOS 起步只需要这一节)
+
+### 端点
+
+| 用途 | 地址 |
+|---|---|
+| REST API 前缀 | `https://api.senanggo.com/api` |
+| Socket.IO | `wss://api.senanggo.com/socket.io/?EIO=4&transport=websocket` |
+| TURN/STUN | `turn:43.97.16.114:3478`(UDP 优先,TCP 备选) |
+
+### 鉴权:先拿 JWT
+
+```
+POST /api/auth/login
+body: { "phone": "6012345678", "password": "xxx", "role": "user" }   // role: user/rider/merchant
+resp: { "success": true, "token": "<JWT>", "user": {...} }
+```
+
+之后所有 calls API 带 `Authorization: Bearer <JWT>`;socket 连接后的第一条消息也用同一张 JWT 鉴权(见第 2 节)。
+**注意:登录有 3 秒节流**——同一账号+IP+UA 3 秒内重复登录会被 429,重试至少间隔 3 秒。
+
+### TURN 凭证:不需要也不能写死
+
+- 客户端**永远不需要**知道 coturn 的静态密钥
+- 每次 invite/join 响应里自带 `iceServers` 数组,内含时效用户名+密码(6 小时有效,与 callId 绑定)
+- 直接塞给 `RTCPeerConnection` 即可;通话中可用 `GET /:callId/ice` 刷新
+- 中继端口段 49152-49252 已在安全组放行(UDP),跨网媒体已生产实测(见第 5 节)
+
+### 自测账号(自助,2 分钟)
+
+```
+POST /api/auth/register
+body: { "phone": "6019xxxxxxx", "password": "xxx", "role": "user", "name": "tester" }
+```
+
+- **user 角色注册即可用**,立刻能登录测 API
+- rider/merchant 角色注册后需管理后台审核(联系服务器团队或 Android 侧协助)
+- 建议 iOS 团队自建专属测试号,不要与 Android QA 号混用
+
 ## 1. REST API 一览
 
 统一前缀 `https://api.senanggo.com/api/calls`,全部需要 `Authorization: Bearer <JWT>`。
@@ -307,6 +349,7 @@ UI 映射:`sending`=单勾灰 / `delivered`=双勾灰 / `read`=双勾绿。
 | **ICE connected + 双向 RTP 音频流** | ✅ | 浏览器端 getStats:下行 75,515 字节/1831 包/**零丢失**,上行 110,572 字节;RTT 4ms;跨 NAT 隔离网段直连成功(peer-reflexive) |
 | 服务端内容幂等:同一载荷连发 3 次 | ✅ | 服务端只落 1 行 seq(见下) |
 | ICE 8 秒自愈超时→客户端干净收场 | ✅ | logcat 音频资源按序释放 |
+| **TURN 中继跨网双向媒体(强制 relay)** | ✅ | 浏览器强制 relay ↔ 手机 srflx(NAT 后):candidate-pair local=relay/udp remote=srflx/udp,RTT 86ms,下行 67KB/893 包丢 2,上行 63KB/896 包;TURN allocate 返回公网中继地址 43.97.16.114:49xxx |
 
 ### 5.1 双通道冗余与服务端内容幂等(iOS 必须理解的设计)
 
